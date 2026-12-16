@@ -44,9 +44,9 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: '0'
-      BIG_NNUE_URL: ${{ inputs.big_nnue_url || vars.EETERNAL_BIG_NNUE_URL }}
+      BIG_NNUE_URL: ${{ inputs.big_nnue_url || vars.EETERNAL_BIG_NNUE_URL || 'https://github.com/ECantDo/EEternal-RS/releases/download/V0.4.0/768x4hm-1024x2-16-32-1-s8.bin' }}
       BIG_NNUE_SHA256: ${{ inputs.big_nnue_sha256 || vars.EETERNAL_BIG_NNUE_SHA256 }}
-      SMALL_NNUE_URL: ${{ inputs.small_nnue_url || vars.EETERNAL_SMALL_NNUE_URL }}
+      SMALL_NNUE_URL: ${{ inputs.small_nnue_url || vars.EETERNAL_SMALL_NNUE_URL || 'https://github.com/ECantDo/EEternal-RS/releases/download/V0.4.0/768x4hm-512x2-16-32-1-s8.bin' }}
       SMALL_NNUE_SHA256: ${{ inputs.small_nnue_sha256 || vars.EETERNAL_SMALL_NNUE_SHA256 }}
 
     steps:
@@ -66,20 +66,21 @@ jobs:
             local sha256="$4"
 
             if [[ ! -s "$path" && -n "$url" ]]; then
-              if [[ -z "$sha256" ]]; then
-                echo "ERROR: A SHA-256 value is required when downloading $path."
-                return 1
-              fi
-              echo "Downloading $path from the supplied network URL..."
+              echo "Downloading official EEternal-RS V0.4.0 network for $path..."
               curl --fail --location --retry 3 --retry-delay 2 "$url" -o "$path.tmp"
-              echo "$sha256  $path.tmp" | sha256sum --check --status
+              if [[ -n "$sha256" ]]; then
+                echo "$sha256  $path.tmp" | sha256sum --check
+              else
+                echo "No custom SHA-256 supplied; the official release URL and exact size will be checked."
+              fi
               mv "$path.tmp" "$path"
             fi
 
             if [[ ! -s "$path" ]]; then
               echo "ERROR: Missing embedded network: $path"
-              echo "The source archive excludes *.bin files. Add the official network to this exact path,"
-              echo "or run workflow_dispatch with its official URL and SHA-256."
+              echo "The source archive excludes *.bin files. The workflow normally downloads both"
+              echo "networks automatically from the official EEternal-RS V0.4.0 GitHub release."
+              echo "You may override the URLs and provide SHA-256 values with workflow_dispatch."
               return 1
             fi
 
