@@ -20,6 +20,8 @@ embed-nnue = []
 # NNUE threat inputs (src/nnue_threats.rs), on by default since 0.3.9 (the embedded nets have them)
 threats = []
 avx2 = []
+# ARM64 build: include a runtime-dispatched Advanced SIMD DotProd layer-1 kernel.
+arm-dotprod = []
 nightly = []
 prefetch = []
 razoring = []
