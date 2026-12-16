@@ -123,9 +123,13 @@ impl NetSize {
 	}
 }
 
-/// The big net with SIMD (AVX2, or wasm's simd128), the small one on the scalar path (`target_feature` is a compile-time flag: the release
-/// builds for x86-64-v2 have no AVX2, `target-cpu=native` builds on an AVX2 machine do)
-pub const DEFAULT_NET: NetSize = if cfg!(any(target_feature = "avx2", target_feature = "simd128")) {
+/// The big net with SIMD (AVX2, wasm simd128, or AArch64 NEON), the small one on scalar-only targets.
+/// `target_feature` is a compile-time flag: x86-64-v2 builds have no AVX2, while `target-cpu=native` may enable it.
+pub const DEFAULT_NET: NetSize = if cfg!(any(
+    target_feature = "avx2",
+    target_feature = "simd128",
+    target_arch = "aarch64"
+)) {
 	NetSize::Big
 } else {
 	NetSize::Small
@@ -523,12 +527,10 @@ fn king_slots(board: &Board) -> [KingSlot; 2] {
 	]
 }
 
-/// Feature add/remove and the output dot-product, with AVX2 and wasm simd128
-/// backends selected at compile time and a portable scalar fallback otherwise.
-/// This is the same split Reckless uses (`mod forward { mod vectorized; mod scalar; }`),
-/// just without a neon branch - add that the same way if/when you need it,
-/// following the `simd128` module (also 128-bit) as a template.
-
+/// Feature add/remove and output backends: AVX2/AVX-512, ARM64 NEON, optional
+/// runtime-dispatched ARM DotProd, wasm simd128, and a portable scalar fallback.
+/// The ARM DotProd kernel is confined to one `#[target_feature]` function; the
+/// binary remains baseline AArch64 and checks the device before calling it.
 ///
 /// AVX2 only activates if the crate is actually *compiled* with it enabled -
 /// `cfg(target_feature = "avx2")` reflects compile flags, not the host CPU.
@@ -599,7 +601,9 @@ mod forward {
 			avx2::rows::<H>(cache, cache, out, params, add, sub);
 			#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 			simd128::rows::<H>(cache, cache, out, params, add, sub);
-			#[cfg(not(any(target_feature = "avx2", target_feature = "simd128")))]
+			#[cfg(target_arch = "aarch64")]
+			neon::rows::<H>(cache, cache, out, params, add, sub);
+			#[cfg(not(any(target_feature = "avx2", target_feature = "simd128", target_arch = "aarch64")))]
 			scalar::rows::<H>(cache, cache, out, params, add, sub);
 		}
 	}
@@ -621,7 +625,9 @@ mod forward {
 			avx2::rows::<H>(input.as_ptr(), out, out, params, add, sub);
 			#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 			simd128::rows::<H>(input.as_ptr(), out, out, params, add, sub);
-			#[cfg(not(any(target_feature = "avx2", target_feature = "simd128")))]
+			#[cfg(target_arch = "aarch64")]
+			neon::rows::<H>(input.as_ptr(), out, out, params, add, sub);
+			#[cfg(not(any(target_feature = "avx2", target_feature = "simd128", target_arch = "aarch64")))]
 			scalar::rows::<H>(input.as_ptr(), out, out, params, add, sub);
 		}
 	}
@@ -643,7 +649,9 @@ mod forward {
 			avx2::threat_rows::<H>(input, out, w, add, sub);
 			#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 			simd128::threat_rows::<H>(input, out, w, add, sub);
-			#[cfg(not(any(target_feature = "avx2", target_feature = "simd128")))]
+			#[cfg(target_arch = "aarch64")]
+			neon::threat_rows::<H>(input, out, w, add, sub);
+			#[cfg(not(any(target_feature = "avx2", target_feature = "simd128", target_arch = "aarch64")))]
 			scalar::threat_rows::<H>(input, out, w, add, sub);
 		}
 	}
@@ -672,7 +680,9 @@ mod forward {
 		}
 		#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 		simd128::add_sub(out, input, params, add, sub);
-		#[cfg(not(any(target_feature = "avx2", target_feature = "simd128")))]
+		#[cfg(target_arch = "aarch64")]
+		neon::add_sub(out, input, params, add, sub);
+		#[cfg(not(any(target_feature = "avx2", target_feature = "simd128", target_arch = "aarch64")))]
 		scalar::add_sub(out, input, params, add, sub);
 	}
 
@@ -700,7 +710,9 @@ mod forward {
 		}
 		#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 		simd128::add_sub2(out, input, params, add, sub1, sub2);
-		#[cfg(not(any(target_feature = "avx2", target_feature = "simd128")))]
+		#[cfg(target_arch = "aarch64")]
+		neon::add_sub2(out, input, params, add, sub1, sub2);
+		#[cfg(not(any(target_feature = "avx2", target_feature = "simd128", target_arch = "aarch64")))]
 		scalar::add_sub2(out, input, params, add, sub1, sub2);
 	}
 
@@ -730,7 +742,9 @@ mod forward {
 		}
 		#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 		simd128::add2_sub2(out, input, params, add1, add2, sub1, sub2);
-		#[cfg(not(any(target_feature = "avx2", target_feature = "simd128")))]
+		#[cfg(target_arch = "aarch64")]
+		neon::add2_sub2(out, input, params, add1, add2, sub1, sub2);
+		#[cfg(not(any(target_feature = "avx2", target_feature = "simd128", target_arch = "aarch64")))]
 		scalar::add2_sub2(out, input, params, add1, add2, sub1, sub2);
 	}
 
@@ -757,7 +771,25 @@ mod forward {
 			avx2::pairwise(them, x_them);
 			avx2::layer1(&x, params.l1_stack(stack), &params.l1_biases[stack])
 		};
-		#[cfg(not(target_feature = "avx2"))]
+		#[cfg(all(target_arch = "aarch64", feature = "arm-dotprod"))]
+		let l1 = {
+			unsafe {
+				neon::pairwise(us, x_us);
+				neon::pairwise(them, x_them);
+			}
+			if std::arch::is_aarch64_feature_detected!("dotprod") {
+				unsafe { dotprod::layer1(&x, params.l1_stack(stack), &params.l1_biases[stack]) }
+			} else {
+				neon::layer1(&x, params.l1_stack(stack), &params.l1_biases[stack])
+			}
+		};
+		#[cfg(all(target_arch = "aarch64", not(feature = "arm-dotprod")))]
+		let l1 = unsafe {
+			neon::pairwise(us, x_us);
+			neon::pairwise(them, x_them);
+			neon::layer1(&x, params.l1_stack(stack), &params.l1_biases[stack])
+		};
+		#[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
 		let l1 = {
 			scalar::pairwise(us, x_us);
 			scalar::pairwise(them, x_them);
@@ -798,7 +830,7 @@ mod forward {
 
 	// ---- scalar fallback: portable, relies on LLVM auto-vectorization ----
 	// Multilayer: wasm uses this module's pairwise + layer 1 (its row updates come from the simd128 module)
-	#[cfg(not(target_feature = "avx2"))]
+	#[cfg(not(any(target_feature = "avx2", target_arch = "aarch64")))]
 	#[cfg_attr(target_feature = "simd128", allow(dead_code))]
 	mod scalar {
 		use super::{Accumulator, NNUEParams};
@@ -1129,6 +1161,221 @@ mod forward {
 				&w[sub1.1],
 				&w[sub2.1],
 			);
+		}
+	}
+
+
+	// ---- ARM64 NEON backend: 8 x i16 accumulator lanes and 16 x i8 layer-1 inputs ----
+	// NEON is part of the baseline AArch64 Android ABI, so these functions need no runtime feature check.
+	#[cfg(target_arch = "aarch64")]
+	mod neon {
+		use super::{Accumulator, NNUEParams};
+		use crate::nnue::{BIG_HIDDEN, L1, QA};
+		use std::arch::aarch64::*;
+
+		/// `out1 = out2 = input + sum(added rows) - sum(removed rows)`, 8 i16 lanes at a time.
+		pub unsafe fn rows<const H: usize>(
+			input: *const i16,
+			out1: *mut i16,
+			out2: *mut i16,
+			params: &NNUEParams<H>,
+			add: &[usize],
+			sub: &[usize],
+		) {
+			const { assert!(H % 8 == 0) };
+			let w = &params.input_weights;
+			unsafe {
+				for i in (0..H).step_by(8) {
+					let mut v = vld1q_s16(input.add(i));
+					for &a in add {
+						v = vaddq_s16(v, vld1q_s16(w[a].as_ptr().add(i)));
+					}
+					for &sub_index in sub {
+						v = vsubq_s16(v, vld1q_s16(w[sub_index].as_ptr().add(i)));
+					}
+					vst1q_s16(out1.add(i), v);
+					vst1q_s16(out2.add(i), v);
+				}
+			}
+		}
+
+		/// Threat rows are signed i8 and are widened to i16 before updating the accumulator.
+		pub unsafe fn threat_rows<const H: usize>(
+			input: *const i16,
+			out: *mut i16,
+			w: &[[i8; H]],
+			add: &[usize],
+			sub: &[usize],
+		) {
+			const { assert!(H % 8 == 0) };
+			unsafe {
+				for i in (0..H).step_by(8) {
+					let mut v = vld1q_s16(input.add(i));
+					for &a in add {
+						let row = vmovl_s8(vld1_s8(w[a].as_ptr().add(i)));
+						v = vaddq_s16(v, row);
+					}
+					for &sub_index in sub {
+						let row = vmovl_s8(vld1_s8(w[sub_index].as_ptr().add(i)));
+						v = vsubq_s16(v, row);
+					}
+					vst1q_s16(out.add(i), v);
+				}
+			}
+		}
+
+		fn add_sub_half<const H: usize>(
+			out: &mut [i16; H], input: &[i16; H], w_add: &[i16; H], w_sub: &[i16; H],
+		) {
+			const { assert!(H % 8 == 0) };
+			unsafe {
+				for i in (0..H).step_by(8) {
+					let acc = vld1q_s16(input.as_ptr().add(i));
+					let add = vld1q_s16(w_add.as_ptr().add(i));
+					let sub = vld1q_s16(w_sub.as_ptr().add(i));
+					vst1q_s16(out.as_mut_ptr().add(i), vsubq_s16(vaddq_s16(acc, add), sub));
+				}
+			}
+		}
+
+		fn add_sub2_half<const H: usize>(
+			out: &mut [i16; H], input: &[i16; H], w_add: &[i16; H], w_sub1: &[i16; H], w_sub2: &[i16; H],
+		) {
+			const { assert!(H % 8 == 0) };
+			unsafe {
+				for i in (0..H).step_by(8) {
+					let acc = vld1q_s16(input.as_ptr().add(i));
+					let add = vld1q_s16(w_add.as_ptr().add(i));
+					let sub1 = vld1q_s16(w_sub1.as_ptr().add(i));
+					let sub2 = vld1q_s16(w_sub2.as_ptr().add(i));
+					let res = vsubq_s16(vaddq_s16(acc, add), vaddq_s16(sub1, sub2));
+					vst1q_s16(out.as_mut_ptr().add(i), res);
+				}
+			}
+		}
+
+		fn add2_sub2_half<const H: usize>(
+			out: &mut [i16; H], input: &[i16; H], w_add1: &[i16; H], w_add2: &[i16; H],
+			w_sub1: &[i16; H], w_sub2: &[i16; H],
+		) {
+			const { assert!(H % 8 == 0) };
+			unsafe {
+				for i in (0..H).step_by(8) {
+					let acc = vld1q_s16(input.as_ptr().add(i));
+					let add1 = vld1q_s16(w_add1.as_ptr().add(i));
+					let add2 = vld1q_s16(w_add2.as_ptr().add(i));
+					let sub1 = vld1q_s16(w_sub1.as_ptr().add(i));
+					let sub2 = vld1q_s16(w_sub2.as_ptr().add(i));
+					let res = vsubq_s16(vaddq_s16(acc, vaddq_s16(add1, add2)), vaddq_s16(sub1, sub2));
+					vst1q_s16(out.as_mut_ptr().add(i), res);
+				}
+			}
+		}
+
+		pub fn add_sub<const H: usize>(
+			out: &mut Accumulator<H>, input: &Accumulator<H>, params: &NNUEParams<H>,
+			add: (usize, usize), sub: (usize, usize),
+		) {
+			let w = &params.input_weights;
+			add_sub_half(&mut out.white, &input.white, &w[add.0], &w[sub.0]);
+			add_sub_half(&mut out.black, &input.black, &w[add.1], &w[sub.1]);
+		}
+
+		pub fn add_sub2<const H: usize>(
+			out: &mut Accumulator<H>, input: &Accumulator<H>, params: &NNUEParams<H>,
+			add: (usize, usize), sub1: (usize, usize), sub2: (usize, usize),
+		) {
+			let w = &params.input_weights;
+			add_sub2_half(&mut out.white, &input.white, &w[add.0], &w[sub1.0], &w[sub2.0]);
+			add_sub2_half(&mut out.black, &input.black, &w[add.1], &w[sub1.1], &w[sub2.1]);
+		}
+
+		pub fn add2_sub2<const H: usize>(
+			out: &mut Accumulator<H>, input: &Accumulator<H>, params: &NNUEParams<H>,
+			add1: (usize, usize), add2: (usize, usize), sub1: (usize, usize), sub2: (usize, usize),
+		) {
+			let w = &params.input_weights;
+			add2_sub2_half(&mut out.white, &input.white, &w[add1.0], &w[add2.0], &w[sub1.0], &w[sub2.0]);
+			add2_sub2_half(&mut out.black, &input.black, &w[add1.1], &w[add2.1], &w[sub1.1], &w[sub2.1]);
+		}
+
+		/// Exact scalar pairwise formula: ((clamp(a, 0..QA) * clamp(b, 0..QA) + 256) >> 9).
+		pub unsafe fn pairwise<const H: usize>(side: &[i16; H], out: &mut [u8]) {
+			debug_assert_eq!(out.len(), H / 2);
+			const { assert!(H % 16 == 0) };
+			unsafe {
+				let zero = vdupq_n_s16(0);
+				let max = vdupq_n_s16(QA as i16);
+				let rounding = vdupq_n_s32(256);
+				for i in (0..H / 2).step_by(8) {
+					let a0 = vld1q_s16(side.as_ptr().add(i));
+					let b0 = vld1q_s16(side.as_ptr().add(i + H / 2));
+					let a = vminq_s16(vmaxq_s16(a0, zero), max);
+					let b = vminq_s16(vmaxq_s16(b0, zero), max);
+					let lo = vshrq_n_s32::<9>(vaddq_s32(vmull_s16(vget_low_s16(a), vget_low_s16(b)), rounding));
+					let hi = vshrq_n_s32::<9>(vaddq_s32(vmull_s16(vget_high_s16(a), vget_high_s16(b)), rounding));
+					let packed = vcombine_s16(vqmovn_s32(lo), vqmovn_s32(hi));
+					vst1_u8(out.as_mut_ptr().add(i), vqmovun_s16(packed));
+				}
+			}
+		}
+
+		/// NEON signed-byte multiply/widen backend for the 4-input sparse groups in layer 1.
+		/// Inputs are 0..127, so their bit pattern is valid as signed i8 for `vmull_s8`.
+		pub fn layer1<const H: usize>(x: &[u8; H], weights: &[i8], biases: &[i32; L1]) -> [i32; L1] {
+			const { assert!(H <= BIG_HIDDEN && H % 4 == 0) };
+			debug_assert_eq!(weights.len(), H * L1);
+			let mut sums = *biases;
+			unsafe {
+				for (g, xs) in x.chunks_exact(4).enumerate() {
+					if xs.iter().all(|&v| v == 0) { continue; }
+					let word = (x.as_ptr().add(g * 4) as *const i32).read_unaligned();
+					let xv = vreinterpret_s8_s32(vdup_n_s32(word));
+					for j in (0..L1).step_by(2) {
+						let wv = vld1_s8(weights.as_ptr().add(g * L1 * 4 + j * 4));
+						let products = vmull_s8(xv, wv);
+						let pairs = vpaddl_s16(products);
+						let dot2 = vpadd_s32(pairs, pairs);
+						sums[j] += vget_lane_s32::<0>(dot2);
+						sums[j + 1] += vget_lane_s32::<1>(dot2);
+					}
+				}
+			}
+			sums
+		}
+	}
+
+	// ---- ARM64 DotProd output kernel; only this function requires FEAT_DotProd ----
+	// AArch64's `vdotq_s32` is stable from Rust 1.98. Inputs are bytes in 0..127 and weights are i8,
+	// so signed SDOT is bit-exact and needs no activation offset or correction term.
+	#[cfg(all(target_arch = "aarch64", feature = "arm-dotprod"))]
+	mod dotprod {
+		use super::NNUEParams;
+		use crate::nnue::{BIG_HIDDEN, L1};
+		use std::arch::aarch64::*;
+
+		#[target_feature(enable = "neon,dotprod")]
+		#[inline(never)]
+		pub unsafe fn layer1<const H: usize>(x: &[u8; H], weights: &[i8], biases: &[i32; L1]) -> [i32; L1] {
+			const { assert!(H <= BIG_HIDDEN && H % 4 == 0 && L1 % 4 == 0) };
+			debug_assert_eq!(weights.len(), H * L1);
+			let mut sums = *biases;
+			unsafe {
+				for (g, xs) in x.chunks_exact(4).enumerate() {
+					if xs.iter().all(|&v| v == 0) { continue; }
+					// Android AArch64 is little-endian; one i32 duplicates the four activation bytes four times.
+					let word = (x.as_ptr().add(g * 4) as *const i32).read_unaligned();
+					let xv = vreinterpretq_s8_s32(vdupq_n_s32(word));
+					for j in (0..L1).step_by(4) {
+						let offset = g * L1 * 4 + j * 4;
+						let wv = vld1q_s8(weights.as_ptr().add(offset));
+						let acc = vld1q_s32(sums.as_ptr().add(j));
+						let result = vdotq_s32(acc, xv, wv);
+						vst1q_s32(sums.as_mut_ptr().add(j), result);
+					}
+				}
+			}
+			sums
 		}
 	}
 
