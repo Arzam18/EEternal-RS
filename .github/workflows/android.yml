@@ -185,10 +185,18 @@ jobs:
           echo 'Verified: the baseline NEON executable does not require SDOT.'
           rm -f dist/*-disassembly.txt
 
-      - name: Upload Android ARM64 executables
+      - name: Upload Android ARM64 NEON artifact
         uses: actions/upload-artifact@v4
         with:
-          name: EEternal-RS-Android-ARM64-NEON-DotProd
-          path: dist/eeternal-rs-0.4.0-android-arm64-*
+          name: EEternal-RS-Android-NEON
+          path: dist/eeternal-rs-0.4.0-android-arm64-neon
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload Android ARM64 DotProd artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EEternal-RS-Android-DotProd
+          path: dist/eeternal-rs-0.4.0-android-arm64-dotprod
           if-no-files-found: error
           compression-level: 0
