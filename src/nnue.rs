@@ -1334,8 +1334,8 @@ mod forward {
 					for j in (0..L1).step_by(2) {
 						let wv = vld1_s8(weights.as_ptr().add(g * L1 * 4 + j * 4));
 						let products = vmull_s8(xv, wv);
-						let pairs = vpaddl_s16(products);
-						let dot2 = vpadd_s32(pairs, pairs);
+						let pairs = vpaddlq_s16(products);
+						let dot2 = vpadd_s32(vget_low_s32(pairs), vget_high_s32(pairs));
 						sums[j] += vget_lane_s32::<0>(dot2);
 						sums[j + 1] += vget_lane_s32::<1>(dot2);
 					}
