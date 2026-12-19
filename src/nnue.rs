@@ -756,10 +756,25 @@ mod forward {
 		params: &NNUEParams<H>,
 		stack: usize,
 	) -> i32 {
+		output_with(acc, None, stm, params, stack)
+	}
+
+	/// `output` of `acc + threat` (i16 lanes, wrapping), the sum made as pairwise reads them instead of copied first
+	pub fn output_with<const H: usize>(
+		acc: &Accumulator<H>,
+		threat: Option<&Accumulator<H>>,
+		stm: Color,
+		params: &NNUEParams<H>,
+		stack: usize,
+	) -> i32 {
 		let (us, them) = match stm {
 			Color::White => (&acc.white, &acc.black),
 			Color::Black => (&acc.black, &acc.white),
 		};
+		let threat_sides = threat.map(|t| match stm {
+			Color::White => (&t.white, &t.black),
+			Color::Black => (&t.black, &t.white),
+		});
 
 		// 0..127 each: x[i] = (clamp(side[i]) * clamp(side[i + H/2]) + 256) >> 9 (rounded), stm's H/2 first
 		let mut x = [0u8; H];
@@ -767,8 +782,16 @@ mod forward {
 
 		#[cfg(target_feature = "avx2")]
 		let l1 = unsafe {
-			avx2::pairwise(us, x_us);
-			avx2::pairwise(them, x_them);
+			match threat_sides {
+				Some((t_us, t_them)) => {
+					avx2::pairwise_sum(us, t_us, x_us);
+					avx2::pairwise_sum(them, t_them, x_them);
+				}
+				None => {
+					avx2::pairwise(us, x_us);
+					avx2::pairwise(them, x_them);
+				}
+			}
 			avx2::layer1(&x, params.l1_stack(stack), &params.l1_biases[stack])
 		};
 		#[cfg(all(target_arch = "aarch64", feature = "arm-dotprod"))]
@@ -791,8 +814,24 @@ mod forward {
 		};
 		#[cfg(all(not(target_arch = "aarch64"), not(target_feature = "avx2")))]
 		let l1 = {
-			scalar::pairwise(us, x_us);
-			scalar::pairwise(them, x_them);
+			match threat_sides {
+				Some((t_us, t_them)) => {
+					let mut a = *us;
+					let mut b = *them;
+					for (o, &v) in a.iter_mut().zip(t_us.iter()) {
+						*o = o.wrapping_add(v);
+					}
+					for (o, &v) in b.iter_mut().zip(t_them.iter()) {
+						*o = o.wrapping_add(v);
+					}
+					scalar::pairwise(&a, x_us);
+					scalar::pairwise(&b, x_them);
+				}
+				None => {
+					scalar::pairwise(us, x_us);
+					scalar::pairwise(them, x_them);
+				}
+			}
 			scalar::layer1(&x, params.l1_stack(stack), &params.l1_biases[stack])
 		};
 
@@ -1426,7 +1465,10 @@ mod forward {
 			}
 		}
 
-		/// `out = input + sum(added rows) - sum(removed rows)`, i8 rows widened to i16, 16 lanes at a time
+		/// `out = input + sum(added rows) - sum(removed rows)`, i8 rows widened to i16.
+		/// 128 lanes (8 registers) at a time, like Reckless: the 8 adds of a row are independent of each other (one
+		/// register made every add wait on the one before), and an added and a removed row go in together. i16
+		/// adds wrap, so the order doesn't change the result.
 		#[target_feature(enable = "avx2")]
 		pub unsafe fn threat_rows<const H: usize>(
 			input: *const i16,
@@ -1435,17 +1477,38 @@ mod forward {
 			add: &[usize],
 			sub: &[usize],
 		) {
+			const REGS: usize = 8;
+			const LANES: usize = 16;
+			const { assert!(H % (REGS * LANES) == 0) };
 			unsafe {
-				let row = |r: &[i8; H], i: usize| _mm256_cvtepi8_epi16(_mm_loadu_si128(r.as_ptr().add(i) as *const __m128i));
-				for i in (0..H).step_by(16) {
-					let mut v = _mm256_loadu_si256(input.add(i) as *const __m256i);
-					for &a in add {
-						v = _mm256_add_epi16(v, row(&w[a], i));
+				let row = |r: *const i8, k: usize| _mm256_cvtepi8_epi16(_mm_loadu_si128(r.add(k * LANES) as *const __m128i));
+				let pairs = add.len().min(sub.len());
+				for base in (0..H).step_by(REGS * LANES) {
+					let mut v = [_mm256_setzero_si256(); REGS];
+					for (k, r) in v.iter_mut().enumerate() {
+						*r = _mm256_loadu_si256(input.add(base + k * LANES) as *const __m256i);
 					}
-					for &s in sub {
-						v = _mm256_sub_epi16(v, row(&w[s], i));
+					for j in 0..pairs {
+						let (a, s) = (w[add[j]].as_ptr().add(base), w[sub[j]].as_ptr().add(base));
+						for (k, r) in v.iter_mut().enumerate() {
+							*r = _mm256_add_epi16(*r, _mm256_sub_epi16(row(a, k), row(s, k)));
+						}
 					}
-					_mm256_storeu_si256(out.add(i) as *mut __m256i, v);
+					for &x in &add[pairs..] {
+						let a = w[x].as_ptr().add(base);
+						for (k, r) in v.iter_mut().enumerate() {
+							*r = _mm256_add_epi16(*r, row(a, k));
+						}
+					}
+					for &x in &sub[pairs..] {
+						let s = w[x].as_ptr().add(base);
+						for (k, r) in v.iter_mut().enumerate() {
+							*r = _mm256_sub_epi16(*r, row(s, k));
+						}
+					}
+					for (k, r) in v.iter().enumerate() {
+						_mm256_storeu_si256(out.add(base + k * LANES) as *mut __m256i, *r);
+					}
 				}
 			}
 		}
@@ -1610,6 +1673,36 @@ mod forward {
 			)
 		}
 
+		/// `pairwise` of `side + extra` (wrapping i16 adds, as the summed accumulator would have had)
+		#[target_feature(enable = "avx2")]
+		pub unsafe fn pairwise_sum<const H: usize>(side: &[i16; H], extra: &[i16; H], out: &mut [u8]) {
+			debug_assert_eq!(out.len(), H / 2);
+			let (s, e) = (side.as_ptr(), extra.as_ptr());
+			let ld = |i: usize| unsafe {
+				_mm256_add_epi16(
+					_mm256_loadu_si256(s.add(i) as *const __m256i),
+					_mm256_loadu_si256(e.add(i) as *const __m256i),
+				)
+			};
+			let zero = _mm256_setzero_si256();
+			let qa = _mm256_set1_epi16(QA as i16);
+			unsafe {
+				for i in (0..H / 2).step_by(32) {
+					let p0 = _mm256_mulhrs_epi16(
+						_mm256_slli_epi16::<6>(_mm256_min_epi16(_mm256_max_epi16(ld(i), zero), qa)),
+						_mm256_min_epi16(ld(i + H / 2), qa),
+					);
+					let p1 = _mm256_mulhrs_epi16(
+						_mm256_slli_epi16::<6>(_mm256_min_epi16(_mm256_max_epi16(ld(i + 16), zero), qa)),
+						_mm256_min_epi16(ld(i + 16 + H / 2), qa),
+					);
+					let packed =
+						_mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi16(p0, p1));
+					_mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut __m256i, packed);
+				}
+			}
+		}
+
 		/// 16 accumulator values capped at QA but not at 0: pairwise's second factor. If it's negative the product is
 		/// too (the first factor is >= 0), and packus turns that into 0, the same as clamping it first.
 		#[target_feature(enable = "avx2")]
@@ -1671,6 +1764,25 @@ mod forward {
 			}
 		}
 
+		/// For each 8-bit mask, the positions of its set bits (the rest 0): one 16-byte store writes a whole
+		/// 8-group chunk's non-zero indices, however many there are
+		static NNZ: [[u16; 8]; 256] = {
+			let mut t = [[0u16; 8]; 256];
+			let mut m = 0;
+			while m < 256 {
+				let (mut n, mut b) = (0, 0);
+				while b < 8 {
+					if m & (1 << b) != 0 {
+						t[m][n] = b as u16;
+						n += 1;
+					}
+					b += 1;
+				}
+				m += 1;
+			}
+			t
+		};
+
 		/// Layer 1's sums for one stack (biases + weights . x), over only the groups of 4 inputs that aren't all 0;
 		/// after pairwise, most are. Each group's 4 bytes go to every lane and meet the 64 bytes of weights for
 		/// those 4 inputs and all 16 neurons (see `NNUEParams::l1_stack`), and `dot4` leaves each neuron's 4
@@ -1688,17 +1800,18 @@ mod forward {
 			unsafe {
 				// The non-zero groups: 8 per 32 bytes. Read as an i32 a group is > 0 exactly when it isn't all 0,
 				// since each byte is <= 127.
-				let mut groups = [0u16; BIG_HIDDEN / 4];
+				// (8 spare: a chunk's store always writes 8 indices, only `popcount` of them count)
+				let mut groups = [0u16; BIG_HIDDEN / 4 + 8];
 				let mut count = 0;
 				for c in (0..H).step_by(32) {
 					let v = _mm256_loadu_si256(x.as_ptr().add(c) as *const __m256i);
-					let mut mask =
-						_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(v, zero))) as u32;
-					while mask != 0 {
-						*groups.get_unchecked_mut(count) = (c / 4) as u16 + mask.trailing_zeros() as u16;
-						count += 1;
-						mask &= mask - 1;
-					}
+					let mask = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(v, zero))) as usize;
+					let idx = _mm_add_epi16(
+						_mm_loadu_si128(NNZ.get_unchecked(mask).as_ptr() as *const __m128i),
+						_mm_set1_epi16((c / 4) as i16),
+					);
+					_mm_storeu_si128(groups.as_mut_ptr().add(count) as *mut __m128i, idx);
+					count += mask.count_ones() as usize;
 				}
 
 				let x32 = x.as_ptr() as *const i32;
@@ -1769,7 +1882,9 @@ mod forward {
 			}
 		}
 
-		/// `out = input + sum(added rows) - sum(removed rows)`, i8 rows widened to i16, 32 lanes at a time
+		/// `out = input + sum(added rows) - sum(removed rows)`, i8 rows widened to i16.
+		/// 256 lanes (8 registers) at a time, as in the AVX2 version: independent adds instead of one chain, and an
+		/// added and a removed row go in together (i16 adds wrap, so the order doesn't change the result).
 		#[target_feature(enable = "avx512bw")]
 		pub unsafe fn threat_rows<const H: usize>(
 			input: *const i16,
@@ -1778,18 +1893,37 @@ mod forward {
 			add: &[usize],
 			sub: &[usize],
 		) {
+			const REGS: usize = 8;
+			const { assert!(H % (REGS * LANES) == 0) };
 			unsafe {
-				let row =
-					|r: &[i8; H], i: usize| _mm512_cvtepi8_epi16(_mm256_loadu_si256(r.as_ptr().add(i) as *const __m256i));
-				for i in (0..H).step_by(LANES) {
-					let mut v = load(input.add(i));
-					for &a in add {
-						v = _mm512_add_epi16(v, row(&w[a], i));
+				let row = |r: *const i8, k: usize| _mm512_cvtepi8_epi16(_mm256_loadu_si256(r.add(k * LANES) as *const __m256i));
+				let pairs = add.len().min(sub.len());
+				for base in (0..H).step_by(REGS * LANES) {
+					let mut v = [_mm512_setzero_si512(); REGS];
+					for (k, r) in v.iter_mut().enumerate() {
+						*r = load(input.add(base + k * LANES));
 					}
-					for &s in sub {
-						v = _mm512_sub_epi16(v, row(&w[s], i));
+					for j in 0..pairs {
+						let (a, s) = (w[add[j]].as_ptr().add(base), w[sub[j]].as_ptr().add(base));
+						for (k, r) in v.iter_mut().enumerate() {
+							*r = _mm512_add_epi16(*r, _mm512_sub_epi16(row(a, k), row(s, k)));
+						}
 					}
-					store(out.add(i), v);
+					for &x in &add[pairs..] {
+						let a = w[x].as_ptr().add(base);
+						for (k, r) in v.iter_mut().enumerate() {
+							*r = _mm512_add_epi16(*r, row(a, k));
+						}
+					}
+					for &x in &sub[pairs..] {
+						let s = w[x].as_ptr().add(base);
+						for (k, r) in v.iter_mut().enumerate() {
+							*r = _mm512_sub_epi16(*r, row(s, k));
+						}
+					}
+					for (k, r) in v.iter().enumerate() {
+						store(out.add(base + k * LANES), *r);
+					}
 				}
 			}
 		}
@@ -2165,6 +2299,43 @@ fn threat_rows_of(keys: &[u32], persp: Color, flip: bool, out: &mut [usize]) -> 
 /// from zero instead
 const MAX_DIRTY: usize = 96;
 
+/// `BEYOND[f][s]`: the squares past `s` on the line from `f` through `s` (empty when they're not on one line)
+static BEYOND: [[u64; 64]; 64] = {
+	let mut t = [[0u64; 64]; 64];
+	let dirs: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)];
+	let mut f = 0;
+	while f < 64 {
+		let mut d = 0;
+		while d < 8 {
+			let (df, dr) = dirs[d];
+			// the squares from `f` along this direction, in order
+			let mut ray = [0usize; 8];
+			let mut n = 0;
+			let (mut file, mut rank) = ((f % 8) as i32 + df, (f / 8) as i32 + dr);
+			while file >= 0 && file < 8 && rank >= 0 && rank < 8 {
+				ray[n] = (rank * 8 + file) as usize;
+				n += 1;
+				file += df;
+				rank += dr;
+			}
+			let mut i = 0;
+			while i < n {
+				let mut past = 0u64;
+				let mut j = i + 1;
+				while j < n {
+					past |= 1u64 << ray[j];
+					j += 1;
+				}
+				t[f][ray[i]] = past;
+				i += 1;
+			}
+			d += 1;
+		}
+		f += 1;
+	}
+	t
+};
+
 /// The pieces, for working out which threat pairs moves change without listing them all (the way Stockfish's
 /// `do_move` finds its dirty threats): taking a piece off a square or putting one on changes only
 ///   * the pairs of the piece itself (it attacks from there)
@@ -2227,9 +2398,9 @@ impl ThreatWalk {
 		let bit = 1u64 << sq;
 		debug_assert_eq!(self.occ & bit != 0, !on);
 
-		// sliders whose rays reach `sq` (not the piece on it): their pairs are worked out before and after. A ray
-		// reaches `sq` the same whether or not it's occupied, so this is the same set both times.
-		let mut sliders = [(0u8, 0u8, 0u64); 16];
+		// sliders whose rays reach `sq` (not the piece on it). Putting a piece on `sq` or taking it off changes only
+		// their pair with `sq` and their pairs past `sq` on that same line; this set is the same either way.
+		let mut sliders = [(0u8, 0u8); 16];
 		let mut n = 0;
 		for c in 0..2 {
 			let view = Bitboard(self.view(c));
@@ -2239,8 +2410,7 @@ impl ThreatWalk {
 			while from != 0 {
 				let f = from.trailing_zeros() as u8;
 				from &= from - 1;
-				let attacker = self.mailbox[f as usize];
-				sliders[n] = (attacker, f, self.attacks(attacker as usize, f) & self.occ);
+				sliders[n] = (self.mailbox[f as usize], f);
 				n += 1;
 			}
 		}
@@ -2292,20 +2462,34 @@ impl ThreatWalk {
 			return false;
 		}
 
-		for &(attacker, f, before) in &sliders[..n] {
-			let after = self.attacks(attacker as usize, f) & self.occ;
-			for (mut b, out, len, on_board) in [(after & !before, &mut *appear, &mut *na, true), (before & !after, &mut *vanish, &mut *nv, false)] {
-				if b.count_ones() as usize > out.len() - *len {
+		for &(attacker, f) in &sliders[..n] {
+			let attacker = attacker as usize;
+			// its pair with the piece on `sq`: there only while the piece is
+			let (with, past, n_with, n_past) = if on { (&mut *appear, &mut *vanish, &mut *na, &mut *nv) } else { (&mut *vanish, &mut *appear, &mut *nv, &mut *na) };
+			if *n_with >= with.len() {
+				return false;
+			}
+			with[*n_with] = pack(attacker, f, a, sq);
+			*n_with += 1;
+			// the slider sees through its enemy king: one on `sq` doesn't block it
+			let enemy_king = (1 - attacker / 6) * 6 + 5;
+			if a == enemy_king {
+				continue;
+			}
+			// past `sq`: the pieces it reaches while `sq` is empty (up to and including the first one that isn't
+			// its enemy king), nearest first
+			let mut ray = BEYOND[f as usize][sq as usize] & self.occ;
+			while ray != 0 {
+				let to = if sq > f { ray.trailing_zeros() as u8 } else { 63 - ray.leading_zeros() as u8 };
+				ray ^= 1u64 << to;
+				if *n_past >= past.len() {
 					return false;
 				}
-				while b != 0 {
-					let to = b.trailing_zeros() as u8;
-					b &= b - 1;
-					// the piece there: `sq`'s is `a` (on the board only on its side of the change), the rest didn't move
-					let q = if to == sq { a } else { self.mailbox[to as usize] as usize };
-					debug_assert!(to != sq || on == on_board);
-					out[*len] = pack(attacker as usize, f, q, to);
-					*len += 1;
+				let q = self.mailbox[to as usize] as usize;
+				past[*n_past] = pack(attacker, f, q, to);
+				*n_past += 1;
+				if q != enemy_king {
+					break;
 				}
 			}
 		}
@@ -2416,6 +2600,18 @@ impl<const H: usize> Network<H> {
 		self.index -= 1;
 	}
 
+	/// Brings this ply's accumulators up to date without running the net (the eval came from the TT): the children
+	/// all start from them, so skipping this would make every child redo this ply's update
+	fn update_accumulators(&mut self, board: &Board) {
+		let Some(params) = self.parameters else {
+			return;
+		};
+		self.ensure_accurate(&params, board);
+		if THREATS {
+			self.ensure_threats(params, board);
+		}
+	}
+
 	fn evaluate(&mut self, board: &Board) -> i32 {
 		let Some(params) = self.parameters else {
 			return 0;
@@ -2427,13 +2623,7 @@ impl<const H: usize> Network<H> {
 		if THREATS {
 			self.ensure_threats(params, board);
 			let entry = &self.stack[self.index];
-			let mut sum = entry.accumulator;
-			for (out, t) in [(&mut sum.white, &entry.threat.white), (&mut sum.black, &entry.threat.black)] {
-				for (o, &v) in out.iter_mut().zip(t.iter()) {
-					*o = o.wrapping_add(v);
-				}
-			}
-			return forward::output(&sum, board.side_to_move(), &params, stack);
+			return forward::output_with(&entry.accumulator, Some(&entry.threat), board.side_to_move(), &params, stack);
 		}
 
 		let acc = &self.stack[self.index].accumulator;
@@ -2784,6 +2974,15 @@ impl NNUE {
 			self.big.evaluate(board)
 		}
 	}
+
+	/// The accumulators without the net's output (see `Network::update_accumulators`)
+	pub fn update_accumulators(&mut self, board: &Board) {
+		if self.use_small {
+			self.small.update_accumulators(board)
+		} else {
+			self.big.update_accumulators(board)
+		}
+	}
 }
 
 impl Default for NNUE {
@@ -2809,6 +3008,7 @@ mod tests {
 		square::Square,
 	};
 	use std::sync::Mutex;
+	use crate::board::make_move::UpdateThreats;
 
 	/// The active net is a global; tests that change it take this so they don't race
 	static NET_LOCK: Mutex<()> = Mutex::new(());
@@ -2962,7 +3162,7 @@ mod tests {
 						let delta = MoveDelta::new(mv, &board);
 						refreshes += delta.needs_refresh() as usize;
 						net.push(delta);
-						board.make_move(mv);
+						board.make_move::<UpdateThreats>(mv);
 						played.push(mv);
 					}
 					if next(&mut seed) % 3 == 0 {

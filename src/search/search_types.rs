@@ -1,20 +1,25 @@
 mod search_stack;
 pub use search_stack::SearchStack;
 
-use crate::history::{ContinuationHistory, CorrectionHistory};
-use crate::params;
-use crate::settings::Settings;
-use crate::types::color::Color;
-use crate::types::piece::{Piece, PieceType};
-use crate::types::score::ScoreType;
-use crate::types::square::Square;
+use crate::history::ContinuationCorrectionHistory;
 use crate::{
-	board::Board,
+	board::{Board, make_move::UpdateThreats},
+	history::{ContinuationHistory, CorrectionHistory},
 	history::{NoisyHistory, QuietHistory},
 	nnue::NNUE,
+	params,
+	settings::Settings,
 	time_manager::Limits,
 	time_manager::TimeManager,
-	types::{MAX_PLY, moves::Move, score::Score, tt::TranspositionTable},
+	types::{
+		MAX_PLY,
+		color::Color,
+		moves::Move,
+		piece::{Piece, PieceType},
+		score::{Score, ScoreType},
+		square::Square,
+		tt::TranspositionTable,
+	},
 };
 use std::sync::{
 	Arc, LazyLock,
@@ -57,6 +62,8 @@ pub struct SharedData {
 	pub multi_pv: AtomicUsize,
 	/// Syzygy probes that gave a result this search (all threads)
 	pub tb_hits: AtomicU64,
+	/// Cached DTZ probes (`tablebase::probe_dtz_cached`)
+	pub tb_cache: TranspositionTable,
 }
 
 impl SharedData {
@@ -74,6 +81,7 @@ impl SharedData {
 			show_wdl: AtomicBool::new(false),
 			multi_pv: AtomicUsize::new(1),
 			tb_hits: AtomicU64::new(0),
+			tb_cache: TranspositionTable::new(Settings::TB_CACHE_SIZE_MB),
 		}
 	}
 
@@ -93,10 +101,14 @@ pub struct SearchData {
 	pub completed_depth: usize,
 	/// The deepest ply this iteration reached, quiescence included (UCI `seldepth`)
 	pub sel_depth: usize,
-	// Pawn specific corrections
+	/// Pawn specific corrections
 	pub pawn_correction_history: CorrectionHistory,
-	// Non-pawns corrections
+	/// Non-pawns corrections
 	pub correction_history: CorrectionHistory,
+	/// Continuation history (move ordering)
+	pub continuation_history: ContinuationHistory,
+	/// Continuation corrections (keyed by the last two moves)
+	pub continuation_correction_history: ContinuationCorrectionHistory,
 
 	pub killers: Killers,
 	pub nnue: NNUE,
@@ -107,7 +119,6 @@ pub struct SearchData {
 	pub shared_data: Arc<SharedData>,
 	pub time_manager: TimeManager,
 	pub stack: SearchStack<SearchStackEntry>,
-	pub continuation_history: ContinuationHistory,
 	/// Nodes this thread spent under each root move this search (index `search::root_index`), for node TM
 	pub root_nodes: Box<[u64; 4096]>,
 	/// MultiPV: root moves already taken by earlier lines at this depth, skipped at the root (empty for line 1)
@@ -119,6 +130,10 @@ pub struct SearchData {
 	pub root_tb: Vec<(Move, i32)>,
 	/// Syzygy: probe WDL in the search (off when the root was ranked by DTZ: every line is decided already)
 	pub tb_probe_in_search: bool,
+	/// Tablebase mate search on (the root has no pawns)
+	pub tb_mate_search: bool,
+
+	pub nmp_min_ply: i32,
 }
 
 impl SearchData {
@@ -152,6 +167,10 @@ impl SearchData {
 			multipv_lines: Vec::new(),
 			root_tb: Vec::new(),
 			tb_probe_in_search: true,
+			tb_mate_search: true,
+			nmp_min_ply: 0,
+
+			continuation_correction_history: ContinuationCorrectionHistory::default(),
 		}
 	}
 
@@ -164,6 +183,7 @@ impl SearchData {
 		self.sel_depth = 0;
 		self.pawn_correction_history.clear();
 		self.correction_history.clear();
+		self.continuation_correction_history.clear();
 		self.killers = Killers::default();
 		self.nnue.reset(&self.board);
 		self.noisy_history.clear();
@@ -186,9 +206,12 @@ impl SearchData {
 	}
 
 	/// What to add to the raw eval: pawn structure, plus each colour's non-pawn pieces
-	pub fn correction(&self) -> i32 {
+	pub fn correction(&self, ply: i32) -> i32 {
 		let stm = self.board.side_to_move();
+		let p1 = &self.stack[ply - 1];
+		let p2 = &self.stack[ply - 2];
 		(self.pawn_correction_history.get(stm, self.board.pawn_key())
+			+ self.continuation_correction_history.get(p2.moved_piece, p2.moved_to, p1.moved_piece, p1.moved_to) as i32
 			+ self
 				.correction_history
 				.get(stm, self.board.non_pawn_key(Color::White))
@@ -199,8 +222,11 @@ impl SearchData {
 	}
 
 	/// Moves all three corrections toward the search result
-	pub fn update_correction(&mut self, bonus: i32) {
+	pub fn update_correction(&mut self, bonus: i32, ply: i32) {
 		let stm = self.board.side_to_move();
+		let (p1_piece, p1_to) = (self.stack[ply - 1].moved_piece, self.stack[ply - 1].moved_to);
+		let (p2_piece, p2_to) = (self.stack[ply - 2].moved_piece, self.stack[ply - 2].moved_to);
+		self.continuation_correction_history.update(p2_piece, p2_to, p1_piece, p1_to, bonus);
 		let pawn_key = self.board.pawn_key();
 		let white_key = self.board.non_pawn_key(Color::White);
 		let black_key = self.board.non_pawn_key(Color::Black);
@@ -218,9 +244,16 @@ impl SearchData {
 		}
 	}
 
+	/// The eval came from the TT: still update this ply's accumulators, which the children build on
+	pub fn update_accumulators(&mut self) {
+		if self.nnue.is_active() {
+			self.nnue.update_accumulators(&self.board);
+		}
+	}
+
 	pub fn make_move(&mut self, mv: Move) {
 		self.nnue.push(mv, &self.board);
-		self.board.make_move(mv);
+		self.board.make_move::<UpdateThreats>(mv);
 	}
 
 	pub fn undo_move(&mut self, mv: Move) {
@@ -269,11 +302,12 @@ impl SearchData {
 				.continuation_history
 				.get(p1.moved_piece, p1.moved_to, piece, mv.to()) as i32
 				* params::CONTHIST_WEIGHT1_MULT
-				/ 256 + self
-			.continuation_history
-			.get(p2.moved_piece, p2.moved_to, piece, mv.to()) as i32
-			* params::CONTHIST_WEIGHT2_MULT
-			/ 256
+				/ 256
+			+ self
+				.continuation_history
+				.get(p2.moved_piece, p2.moved_to, piece, mv.to()) as i32
+				* params::CONTHIST_WEIGHT2_MULT
+				/ 256
 	}
 
 	pub fn to_uci_info(&self) -> String {
@@ -297,7 +331,11 @@ impl SearchData {
 		));
 
 		// Root in the tablebases: the tables' score for the move unless the search found a mate
-		let tb_score = self.root_tb.iter().find(|(m, _)| *m == line.mv).map(|&(_, s)| s);
+		let tb_score = self
+			.root_tb
+			.iter()
+			.find(|(m, _)| *m == line.mv)
+			.map(|&(_, s)| s);
 		let score = match tb_score {
 			Some(s) if line.score.abs() < Score::MATE_IN_MAX => s,
 			_ => line.score,
@@ -331,7 +369,10 @@ impl SearchData {
 
 		uci_out.push_str(&format!("hashfull {} ", self.shared_data.tt.hashfull()));
 
-		uci_out.push_str(&format!("tbhits {} ", self.shared_data.tb_hits.load(Ordering::Relaxed)));
+		uci_out.push_str(&format!(
+			"tbhits {} ",
+			self.shared_data.tb_hits.load(Ordering::Relaxed)
+		));
 
 		uci_out.push_str(&format!("pv {}", self.board.move_to_uci(line.mv)));
 		for mv in line.pv.line() {

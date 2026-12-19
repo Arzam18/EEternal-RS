@@ -46,12 +46,22 @@ fn build_fathom() {
 	if env::var("CARGO_FEATURE_SYZYGY").is_err() || wasm {
 		return;
 	}
-	cc::Build::new()
+	let mut build = cc::Build::new();
+	build
 		.file("deps/fathom/tbprobe.c")
 		.include("deps/fathom")
 		.define("TB_NO_HELPER_API", None)
+		// Fathom uses the engine's move generator (tablebase.rs)
+		.define("TB_EXTERNAL_MOVEGEN", None)
+		// Cache block maps inside Fathom's decoder (tbprobe.c)
+		.define("TB_BLOCK_MAP", None)
 		.opt_level(3)
-		.warnings(false)
-		.compile("fathom");
+		.warnings(false);
+	// cc ignores RUSTFLAGS: without this Fathom uses a software popcount
+	let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+	if features.split(',').any(|f| f == "popcnt") {
+		build.flag_if_supported("-mpopcnt");
+	}
+	build.compile("fathom");
 	println!("cargo:rustc-cfg=syzygy");
 }

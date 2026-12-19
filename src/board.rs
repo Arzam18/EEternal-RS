@@ -2,11 +2,11 @@ mod evaluate;
 pub mod generate_moves;
 mod is_legal;
 mod key_after;
-mod make_move;
-pub use make_move::piece_threats_of;
+pub(crate) mod make_move;
 pub(crate) use make_move::attack_fn_for;
-pub mod parse;
+pub use make_move::piece_threats_of;
 mod makes_check;
+pub mod parse;
 
 use crate::types::{
 	Rank,
@@ -77,8 +77,9 @@ impl Board {
 	}
 
 	pub fn in_check(&self) -> bool {
-		let stm = self.side_to_move();
-		self.is_square_attacked(self.king_square(stm), !stm)
+		self.board_state.checkers.not_empty()
+		// let stm = self.side_to_move();
+		// self.is_square_attacked(self.king_square(stm), !stm)
 	}
 
 	pub fn pieces(&self, pt: PieceType) -> Bitboard {
@@ -175,6 +176,38 @@ impl Board {
 		self.color_bitboards[piece.color()].set(square);
 		self.piece_bitboards[piece.piece_type()].set(square);
 		self.board_state.hash_keys.toggle(piece, square);
+	}
+
+	/// Bare position from bitboards, for move generation only (no hash). `pieces` in PieceType order.
+	pub(crate) fn load_bitboards(&mut self, colors: [u64; 2], pieces: [u64; 6], en_passant: Square, stm: Color) {
+		for sq in self.occupancies() {
+			self.piece_squares[sq] = Piece::None;
+		}
+		self.color_bitboards = [Bitboard(colors[0]), Bitboard(colors[1])];
+		for (i, bb) in pieces.iter().enumerate() {
+			self.piece_bitboards[i] = Bitboard(*bb);
+			let piece_type = PieceType::ALL[i];
+			for sq in Bitboard(*bb) {
+				let color = if self.color_bitboards[Color::White].contains(sq) { Color::White } else { Color::Black };
+				self.piece_squares[sq] = Piece::new(color, piece_type);
+			}
+		}
+		self.board_state.castling = Castling::default();
+		self.board_state.en_passant = en_passant;
+		self.half_move_number = stm as usize;
+
+		// Move gen only needs the enemy's attacks and the check info
+		let enemy = !stm;
+		let occ_without_our_king = self.occupancies() ^ self.colored_pieces(stm, PieceType::King);
+		let mut attacked = Bitboard(0);
+		for piece_type in PieceType::ALL {
+			let attack = crate::board::make_move::attack_fn_for(enemy, piece_type);
+			for sq in self.colored_pieces(enemy, piece_type) {
+				attacked |= attack(sq, occ_without_our_king);
+			}
+		}
+		self.board_state.threats_by[enemy] = attacked;
+		self.update_check_info();
 	}
 
 	pub fn remove_piece(&mut self, square: Square) -> Piece {
