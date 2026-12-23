@@ -855,7 +855,27 @@ mod forward {
 			}
 			avx2::layer1(x, params.l1_stack(stack), &params.l1_biases[stack])
 		};
-		#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+		// Optional SDOT build: retain the upstream NEON pairwise path (including threat inputs),
+		// then dispatch only layer 1 to the DotProd function after a runtime CPU-feature check.
+		#[cfg(all(target_arch = "aarch64", target_feature = "neon", feature = "arm-dotprod"))]
+		let l1 = unsafe {
+			match threat_sides {
+				Some((t_us, t_them)) => {
+					neon::pairwise_sum(us, t_us, x_us);
+					neon::pairwise_sum(them, t_them, x_them);
+				}
+				None => {
+					neon::pairwise(us, x_us);
+					neon::pairwise(them, x_them);
+				}
+			}
+			if std::arch::is_aarch64_feature_detected!("dotprod") {
+				dotprod::layer1(x, params.l1_stack(stack), &params.l1_biases[stack])
+			} else {
+				neon::layer1(x, params.l1_stack(stack), &params.l1_biases[stack])
+			}
+		};
+		#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(feature = "arm-dotprod")))]
 		let l1 = unsafe {
 			match threat_sides {
 				Some((t_us, t_them)) => {
@@ -1551,6 +1571,53 @@ mod forward {
 				let o = sums.as_mut_ptr();
 				for (c, a) in acc.iter().enumerate() {
 					vst1q_s32(o.add(4 * c), *a);
+				}
+				sums
+			}
+		}
+	}
+
+	// ---- ARM64 DotProd layer-1 kernel; only this function requires FEAT_DotProd ----
+	// The activation vector contains 0..127 bytes, so signed SDOT is bit-exact for the
+	// network's signed i8 weights. The executable itself remains baseline AArch64.
+	#[cfg(all(target_arch = "aarch64", feature = "arm-dotprod"))]
+	mod dotprod {
+		use crate::nnue::{BIG_HIDDEN, L1};
+		use std::arch::aarch64::*;
+
+		#[target_feature(enable = "neon,dotprod")]
+		#[inline(never)]
+		pub unsafe fn layer1<const H: usize>(
+			x: &[u8; H],
+			weights: &[i8],
+			biases: &[i32; L1],
+		) -> [i32; L1] {
+			const { assert!(H <= BIG_HIDDEN && H % 4 == 0 && L1 == 16) };
+			debug_assert_eq!(weights.len(), H * L1);
+			unsafe {
+				let b = biases.as_ptr();
+				let mut acc = [
+					vld1q_s32(b),
+					vld1q_s32(b.add(4)),
+					vld1q_s32(b.add(8)),
+					vld1q_s32(b.add(12)),
+				];
+				let w = weights.as_ptr();
+				for g in 0..H / 4 {
+					let group = u32::from_ne_bytes([x[4 * g], x[4 * g + 1], x[4 * g + 2], x[4 * g + 3]]);
+					if group == 0 {
+						continue;
+					}
+					let xs = vreinterpretq_s8_u32(vdupq_n_u32(group));
+					let wg = w.add(g * L1 * 4);
+					for (chunk, sum) in acc.iter_mut().enumerate() {
+						*sum = vdotq_s32(*sum, xs, vld1q_s8(wg.add(16 * chunk)));
+					}
+				}
+				let mut sums = [0i32; L1];
+				let out = sums.as_mut_ptr();
+				for (chunk, sum) in acc.iter().enumerate() {
+					vst1q_s32(out.add(4 * chunk), *sum);
 				}
 				sums
 			}
